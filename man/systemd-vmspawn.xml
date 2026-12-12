@@ -61,8 +61,10 @@
     registered under the name of the machine with
     <citerefentry><refentrytitle>systemd-ptybrokerd.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
     use <command>ptyctl</command> to attach to it. Note that the virtual machine is terminated if the broker
-    is stopped or restarted. Access is controlled via the polkit
-    action <constant>io.systemd.VirtualMachine.start</constant>. Use
+    is stopped or restarted. Starting a machine is controlled via the polkit
+    action <constant>io.systemd.VirtualMachine.start</constant>. The control socket of a machine may be
+    used by the user that runs it, for everybody else access is controlled via the polkit action
+    <constant>io.systemd.VirtualMachine.manage</constant>. Use
     <command>varlinkctl introspect /run/systemd/io.systemd.VirtualMachine</command> for details about the
     interface.</para>
 

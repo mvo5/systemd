@@ -12,6 +12,7 @@ int vmspawn_varlink_setup(
                 VmspawnVarlinkContext **ret,
                 VmspawnQmpBridge *bridge,
                 const char *runtime_dir,
+                const char *machine_name,
                 char **ret_control_address);
 
 VmspawnVarlinkContext* vmspawn_varlink_context_free(VmspawnVarlinkContext *ctx);

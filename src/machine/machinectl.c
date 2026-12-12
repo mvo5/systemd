@@ -1257,7 +1257,11 @@ static int verb_machine_control_one(const char *machine_name, const char *method
 
         sd_json_variant *reply = NULL;
         const char *error_id = NULL;
-        r = sd_varlink_call(vl, method, /* parameters= */ NULL, &reply, &error_id);
+        r = sd_varlink_callbo(
+                        vl,
+                        method,
+                        &reply, &error_id,
+                        SD_JSON_BUILD_PAIR_BOOLEAN("allowInteractiveAuthentication", arg_ask_password));
         if (r < 0)
                 return log_error_errno(r, "Failed to call %s: %m", method);
         if (error_id)
@@ -2272,7 +2276,8 @@ static int verb_bind_volume(int argc, char *argv[], uintptr_t _data, void *userd
                         &vl_reply, &error_id,
                         SD_JSON_BUILD_PAIR_INTEGER("fileDescriptorIndex", fd_index),
                         SD_JSON_BUILD_PAIR_STRING("name", name),
-                        JSON_BUILD_PAIR_STRING_NON_EMPTY("config", bv->config));
+                        JSON_BUILD_PAIR_STRING_NON_EMPTY("config", bv->config),
+                        SD_JSON_BUILD_PAIR_BOOLEAN("allowInteractiveAuthentication", arg_ask_password));
         if (r < 0)
                 return log_error_errno(r, "Failed to call io.systemd.MachineInstance.AddStorage: %m");
         if (error_id)
@@ -2318,7 +2323,8 @@ static int verb_unbind_volume(int argc, char *argv[], uintptr_t _data, void *use
                         vl,
                         "io.systemd.MachineInstance.RemoveStorage",
                         &reply, &error_id,
-                        SD_JSON_BUILD_PAIR_STRING("name", argv[2]));
+                        SD_JSON_BUILD_PAIR_STRING("name", argv[2]),
+                        SD_JSON_BUILD_PAIR_BOOLEAN("allowInteractiveAuthentication", arg_ask_password));
         if (r < 0)
                 return log_error_errno(r, "Failed to call io.systemd.MachineInstance.RemoveStorage: %m");
         if (error_id)

@@ -28,4 +28,14 @@
                 </defaults>
         </action>
 
+        <action id="io.systemd.VirtualMachine.manage">
+                <description gettext-domain="systemd">Manage a running virtual machine</description>
+                <message gettext-domain="systemd">Authentication is required to manage virtual machine '$(name)'.</message>
+                <defaults>
+                        <allow_any>auth_admin</allow_any>
+                        <allow_inactive>auth_admin</allow_inactive>
+                        <allow_active>auth_admin_keep</allow_active>
+                </defaults>
+        </action>
+
 </policyconfig>

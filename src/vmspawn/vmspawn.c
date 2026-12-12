@@ -4293,7 +4293,7 @@ static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd, sd_varlin
         /* Varlink server for VM control */
         _cleanup_(vmspawn_varlink_context_freep) VmspawnVarlinkContext *varlink_ctx = NULL;
         _cleanup_free_ char *control_address = NULL;
-        r = vmspawn_varlink_setup(&varlink_ctx, bridge, runtime_dir, &control_address);
+        r = vmspawn_varlink_setup(&varlink_ctx, bridge, runtime_dir, arg_machine, &control_address);
         if (r < 0)
                 return r;
 

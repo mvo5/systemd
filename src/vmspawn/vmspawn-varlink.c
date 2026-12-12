@@ -30,10 +30,27 @@ DEFINE_PRIVATE_HASH_OPS_FULL(
 struct VmspawnVarlinkContext {
         sd_varlink_server *varlink_server;
         VmspawnQmpBridge *bridge;
+        char *machine_name;
+        Hashmap *polkit_registry;
         /* Key: sd_varlink* (ref'd), Value: strv filter (NULL = all events).
          * varlink_subscriber_hash_ops handles cleanup of both on removal. */
         Hashmap *subscribed;
 };
+
+static int verify_caller(sd_varlink *link, VmspawnVarlinkContext *ctx) {
+        assert(link);
+        assert(ctx);
+
+        /* The method is dispatched again once polkit replied, hence call this before anything that has
+         * side effects. */
+
+        return varlink_verify_polkit_async(
+                        link,
+                        /* bus= */ NULL,
+                        "io.systemd.VirtualMachine.manage",
+                        (const char**) STRV_MAKE("name", ctx->machine_name),
+                        &ctx->polkit_registry);
+}
 
 /* Shared async completion for simple QMP commands that return no data.
  * Errors are translated to varlink replies, not propagated through sd_event. */
@@ -99,15 +116,28 @@ static int qmp_execute_varlink_async(
 }
 
 static int qmp_execute_simple_async(sd_varlink *link, VmspawnVarlinkContext *ctx, const char *qmp_command) {
+        int r;
+
         assert(link);
         assert(ctx);
         assert(qmp_command);
+
+        r = verify_caller(link, ctx);
+        if (r <= 0)
+                return r;
 
         return qmp_execute_varlink_async(ctx, link, qmp_command, /* arguments= */ NULL, on_qmp_simple_complete);
 }
 
 static int vl_method_terminate(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
-        return qmp_execute_varlink_async(ASSERT_PTR(userdata), link, "quit", /* arguments= */ NULL, on_qmp_terminate_complete);
+        VmspawnVarlinkContext *ctx = ASSERT_PTR(userdata);
+        int r;
+
+        r = verify_caller(link, ctx);
+        if (r <= 0)
+                return r;
+
+        return qmp_execute_varlink_async(ctx, link, "quit", /* arguments= */ NULL, on_qmp_terminate_complete);
 }
 
 static int vl_method_pause(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
@@ -174,6 +204,11 @@ static int on_qmp_describe_complete(
 
 static int vl_method_describe(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
         VmspawnVarlinkContext *ctx = ASSERT_PTR(userdata);
+        int r;
+
+        r = verify_caller(link, ctx);
+        if (r <= 0)
+                return r;
 
         return qmp_execute_varlink_async(ctx, link, "query-status", /* arguments= */ NULL, on_qmp_describe_complete);
 }
@@ -210,6 +245,10 @@ static int vl_method_add_storage(sd_varlink *link, sd_json_variant *parameters, 
 
         if (p.fd_index < 0)
                 return sd_varlink_error_invalid_parameter_name(link, "fileDescriptorIndex");
+
+        r = verify_caller(link, ctx);
+        if (r <= 0)
+                return r;
 
         _cleanup_close_ int fd = sd_varlink_take_fd(link, p.fd_index);
         if (fd < 0)
@@ -248,6 +287,10 @@ static int vl_method_remove_storage(sd_varlink *link, sd_json_variant *parameter
         if (isempty(p.name))
                 return sd_varlink_error_invalid_parameter_name(link, "name");
 
+        r = verify_caller(link, ctx);
+        if (r <= 0)
+                return r;
+
         return vmspawn_qmp_remove_block_device(ctx->bridge, link, p.name);
 }
 
@@ -278,6 +321,10 @@ static int vl_method_replace_storage(sd_varlink *link, sd_json_variant *paramete
 
         if (p.fd_index < 0)
                 return sd_varlink_error_invalid_parameter_name(link, "fileDescriptorIndex");
+
+        r = verify_caller(link, ctx);
+        if (r <= 0)
+                return r;
 
         _cleanup_close_ int fd = sd_varlink_take_fd(link, p.fd_index);
         if (fd < 0)
@@ -323,6 +370,10 @@ static int vl_method_set_memory(sd_varlink *link, sd_json_variant *parameters, s
         if (r != 0)
                 return r;
 
+        r = verify_caller(link, ctx);
+        if (r <= 0)
+                return r;
+
         r = vmspawn_memory_set_target(ctx->bridge->memory, link, FLAGS_SET(flags, SD_VARLINK_METHOD_MORE), bytes);
         if (r == -EOPNOTSUPP)
                 return sd_varlink_error(link, "io.systemd.MachineInstance.NotSupported", /* parameters= */ NULL);
@@ -347,6 +398,10 @@ static int vl_method_subscribe_events(sd_varlink *link, sd_json_variant *paramet
                 {},
         }, &filter);
         if (r != 0)
+                return r;
+
+        r = verify_caller(link, ctx);
+        if (r <= 0)
                 return r;
 
         /* Treat [] identically to null: deliver all events. */
@@ -466,6 +521,7 @@ int vmspawn_varlink_setup(
                 VmspawnVarlinkContext **ret,
                 VmspawnQmpBridge *bridge,
                 const char *runtime_dir,
+                const char *machine_name,
                 char **ret_control_address) {
 
         _cleanup_(vmspawn_varlink_context_freep) VmspawnVarlinkContext *ctx = NULL;
@@ -475,6 +531,7 @@ int vmspawn_varlink_setup(
         assert(ret);
         assert(bridge);
         assert(runtime_dir);
+        assert(machine_name);
 
         sd_event *event = qmp_client_get_event(bridge->qmp);
         assert(event);
@@ -483,9 +540,15 @@ int vmspawn_varlink_setup(
         if (!ctx)
                 return log_oom();
 
-        /* AddStorage receives an fd from the caller. */
+        ctx->machine_name = strdup(machine_name);
+        if (!ctx->machine_name)
+                return log_oom();
+
+        /* AddStorage receives an fd from the caller. Anybody may connect, see verify_caller(), hence make
+         * sure a single user cannot use up all connections. */
         r = varlink_server_new(&ctx->varlink_server,
                                SD_VARLINK_SERVER_INHERIT_USERDATA |
+                               SD_VARLINK_SERVER_ACCOUNT_UID |
                                SD_VARLINK_SERVER_ALLOW_FD_PASSING_INPUT,
                                ctx);
         if (r < 0)
@@ -522,7 +585,7 @@ int vmspawn_varlink_setup(
         if (!listen_address)
                 return log_oom();
 
-        r = sd_varlink_server_listen_address(ctx->varlink_server, listen_address, 0644);
+        r = sd_varlink_server_listen_address(ctx->varlink_server, listen_address, 0666);
         if (r < 0)
                 return log_error_errno(r, "Failed to listen on %s: %m", listen_address);
 
@@ -547,11 +610,13 @@ VmspawnVarlinkContext* vmspawn_varlink_context_free(VmspawnVarlinkContext *ctx) 
         if (!ctx)
                 return NULL;
 
+        ctx->polkit_registry = hashmap_free(ctx->polkit_registry);
         ctx->varlink_server = sd_varlink_server_unref(ctx->varlink_server);
 
         drain_event_subscribers(&ctx->subscribed);
 
         ctx->bridge = vmspawn_qmp_bridge_free(ctx->bridge);
+        free(ctx->machine_name);
 
         return mfree(ctx);
 }
