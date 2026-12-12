@@ -522,7 +522,10 @@
           each provider, named after the provider. The directory itself may not be a symlink. The name of a
           provider has to be printable UTF-8 and may not contain control characters. For example, the storage
           providers are linked as <filename>io.systemd.StorageProvider/fs</filename> and
-          <filename>io.systemd.StorageProvider/block</filename>.</para>
+          <filename>io.systemd.StorageProvider/block</filename>, and
+          <citerefentry><refentrytitle>systemd-vmspawn</refentrytitle><manvolnum>1</manvolnum></citerefentry>
+          links the control socket of a virtual machine as
+          <filename>io.systemd.MachineInstance/<replaceable>NAME</replaceable></filename>.</para>
 
           <para>Use <command>varlinkctl list-registry</command> to show the contents of this
           directory.</para>

@@ -2794,6 +2794,53 @@ static int discover_ovmf_config(OvmfConfig **ret, sd_json_variant **ret_firmware
         return 0;
 }
 
+static int control_socket_link_path(const char *interface, const char *machine, char **ret) {
+        _cleanup_free_ char *registry = NULL;
+        int r;
+
+        assert(interface);
+        assert(machine);
+        assert(ret);
+
+        /* An interface that has several providers is a directory in the Varlink registry, with one entry
+         * for each of them. */
+
+        r = runtime_directory_generic(arg_runtime_scope, "varlink/registry", &registry);
+        if (r < 0)
+                return r;
+
+        char *link = path_join(registry, interface, machine);
+        if (!link)
+                return -ENOMEM;
+
+        *ret = link;
+        return 0;
+}
+
+static int link_control_socket(const char *control_address, const char *interface, char **ret) {
+        _cleanup_free_ char *link = NULL;
+        int r;
+
+        assert(control_address);
+        assert(interface);
+        assert(ret);
+
+        /* Makes the control socket reachable for clients that only know the Varlink registry */
+
+        r = control_socket_link_path(interface, arg_machine, &link);
+        if (r < 0)
+                return r;
+
+        /* We hold the lock on the name, hence anything that is there already is a leftover. The directory
+         * is created via tmpfiles.d/. */
+        r = symlink_atomic(control_address, link);
+        if (r < 0)
+                return r;
+
+        *ret = TAKE_PTR(link);
+        return 0;
+}
+
 static int vl_reply_started(
                 sd_varlink *link,
                 unsigned cid,
@@ -4297,6 +4344,28 @@ static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd, sd_varlin
         if (r < 0)
                 return r;
 
+        /* The machine can be controlled via the address we return also without the links, hence this is
+         * not fatal. */
+        _cleanup_(unlink_and_freep) char *machine_link = NULL, *virtual_machine_link = NULL;
+        if (*start_link) {
+                r = link_control_socket(control_address, "io.systemd.MachineInstance", &machine_link);
+                if (r >= 0) {
+                        r = link_control_socket(
+                                        control_address,
+                                        "io.systemd.VirtualMachineInstance",
+                                        &virtual_machine_link);
+                        if (r < 0)
+                                machine_link = unlink_and_free(machine_link);
+                }
+                if (r == -ENOENT)
+                        log_warning_errno(r,
+                                          "Varlink registry directories for machines are missing (they are "
+                                          "created via tmpfiles.d/), not linking control socket.");
+                else if (r < 0)
+                        log_warning_errno(r,
+                                          "Failed to link control socket into Varlink registry, ignoring: %m");
+        }
+
         TAKE_PTR(bridge);
 
         if (!arg_keep_unit) {
@@ -4887,6 +4956,18 @@ static int claim_machine_name(const char *name, LockFile *ret) {
                 r = rm_rf(runtime_dir, REMOVE_PHYSICAL);
                 if (r < 0)
                         return log_error_errno(r, "Failed to empty stale runtime directory %s: %m", runtime_dir);
+        }
+
+        /* Same for its links in the Varlink registry, which would point to a socket that is gone */
+        FOREACH_STRING(interface, "io.systemd.MachineInstance", "io.systemd.VirtualMachineInstance") {
+                _cleanup_free_ char *link = NULL;
+
+                r = control_socket_link_path(interface, name, &link);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to determine Varlink registry path: %m");
+
+                if (unlink(link) < 0 && errno != ENOENT)
+                        log_debug_errno(errno, "Failed to remove stale link %s, ignoring: %m", link);
         }
 
         *ret = TAKE_GENERIC(lock, LockFile, LOCK_FILE_INIT);

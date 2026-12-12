@@ -42,7 +42,7 @@ static SD_VARLINK_DEFINE_METHOD(
                 SD_VARLINK_DEFINE_OUTPUT(sshAddress, SD_VARLINK_STRING, SD_VARLINK_NULLABLE),
                 SD_VARLINK_FIELD_COMMENT("Path to the private key to authenticate with when connecting to the machine via SSH."),
                 SD_VARLINK_DEFINE_OUTPUT(sshPrivateKeyPath, SD_VARLINK_STRING, SD_VARLINK_NULLABLE),
-                SD_VARLINK_FIELD_COMMENT("Varlink socket address to control the running machine at. The server at this address implements io.systemd.MachineInstance and io.systemd.VirtualMachineInstance."),
+                SD_VARLINK_FIELD_COMMENT("Varlink socket address to control the running machine at. The server at this address implements io.systemd.MachineInstance and io.systemd.VirtualMachineInstance. The socket is also linked into the Varlink registry under the name of the machine, in the directories of these two interfaces."),
                 SD_VARLINK_DEFINE_OUTPUT(controlAddress, SD_VARLINK_STRING, SD_VARLINK_NULLABLE),
                 SD_VARLINK_FIELD_COMMENT("The name the console of the machine is registered under at the PTY broker, if it is. May be used with io.systemd.PTYBroker to attach to the console."),
                 SD_VARLINK_DEFINE_OUTPUT(consoleName, SD_VARLINK_STRING, SD_VARLINK_NULLABLE));

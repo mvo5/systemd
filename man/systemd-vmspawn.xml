@@ -57,7 +57,11 @@
     virtual machine runs. Each connection is served by its own
     instance of <filename>systemd-vmspawn-invoke@.service</filename>, which keeps running as long as the
     virtual machine does, even if the connection is closed. The reply contains the address of the control
-    socket of the machine, which may be used to control it afterwards. The console of the machine is
+    socket of the machine, which may be used to control it afterwards. The control socket is also linked
+    into the Varlink registry, as
+    <filename>/run/varlink/registry/io.systemd.MachineInstance/<replaceable>NAME</replaceable></filename>
+    (and below <filename>io.systemd.VirtualMachineInstance/</filename> too) where
+    <replaceable>NAME</replaceable> is the name of the machine. The console of the machine is
     registered under the name of the machine with
     <citerefentry><refentrytitle>systemd-ptybrokerd.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
     use <command>ptyctl</command> to attach to it. Note that the virtual machine is terminated if the broker
