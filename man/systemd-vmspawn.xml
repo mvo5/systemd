@@ -47,6 +47,25 @@
     file descriptors must be passed with the names <literal>kvm</literal> and <literal>vhost-vsock</literal>
     respectively.</para>
 
+    <para>Virtual machines may also be started via Varlink. The socket unit
+    <filename>systemd-vmspawn-invoke.socket</filename> provides the
+    <constant>io.systemd.VirtualMachine</constant> interface on
+    <filename>/run/systemd/io.systemd.VirtualMachine</filename>.
+    Its <function>Start()</function> method takes the
+    name of the machine, the name of the disk image to boot (see <command>machinectl list-images</command>)
+    and optionally a few settings such as the number of CPUs and the amount of memory, and returns once the
+    virtual machine runs. Each connection is served by its own
+    instance of <filename>systemd-vmspawn-invoke@.service</filename>, which keeps running as long as the
+    virtual machine does, even if the connection is closed. The reply contains the address of the control
+    socket of the machine, which may be used to control it afterwards. The console of the machine is
+    registered under the name of the machine with
+    <citerefentry><refentrytitle>systemd-ptybrokerd.service</refentrytitle><manvolnum>8</manvolnum></citerefentry>,
+    use <command>ptyctl</command> to attach to it. Note that the virtual machine is terminated if the broker
+    is stopped or restarted. Access is controlled via the polkit
+    action <constant>io.systemd.VirtualMachine.start</constant>. Use
+    <command>varlinkctl introspect /run/systemd/io.systemd.VirtualMachine</command> for details about the
+    interface.</para>
+
     <para>Where SMBIOS is available, <command>systemd-vmspawn</command> sets the family field of the SMBIOS
     Type #1 (System Information) structure to <literal>systemd-vmspawn</literal>, so that the VM payload can
     recognize that it has been invoked by <command>systemd-vmspawn</command>. On Linux guests the field is

@@ -653,6 +653,15 @@ units = [
           'conditions' : ['ENABLE_NSPAWN'],
         },
         {
+          'file' : 'systemd-vmspawn-invoke.socket',
+          'conditions' : ['ENABLE_VMSPAWN'],
+          'symlinks' : ['sockets.target.wants/'],
+        },
+        {
+          'file' : 'systemd-vmspawn-invoke@.service.in',
+          'conditions' : ['ENABLE_VMSPAWN'],
+        },
+        {
           'file' : 'systemd-vmspawn@.service.in',
           'conditions' : ['ENABLE_VMSPAWN'],
         },
