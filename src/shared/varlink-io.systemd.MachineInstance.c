@@ -1,12 +1,23 @@
 /* SPDX-License-Identifier: LGPL-2.1-or-later */
 
+#include "bus-polkit.h"
 #include "varlink-io.systemd.MachineInstance.h"
 
-static SD_VARLINK_DEFINE_METHOD(Terminate);
-static SD_VARLINK_DEFINE_METHOD(PowerOff);
-static SD_VARLINK_DEFINE_METHOD(Reboot);
-static SD_VARLINK_DEFINE_METHOD(Pause);
-static SD_VARLINK_DEFINE_METHOD(Resume);
+static SD_VARLINK_DEFINE_METHOD(
+                Terminate,
+                VARLINK_DEFINE_POLKIT_INPUT);
+static SD_VARLINK_DEFINE_METHOD(
+                PowerOff,
+                VARLINK_DEFINE_POLKIT_INPUT);
+static SD_VARLINK_DEFINE_METHOD(
+                Reboot,
+                VARLINK_DEFINE_POLKIT_INPUT);
+static SD_VARLINK_DEFINE_METHOD(
+                Pause,
+                VARLINK_DEFINE_POLKIT_INPUT);
+static SD_VARLINK_DEFINE_METHOD(
+                Resume,
+                VARLINK_DEFINE_POLKIT_INPUT);
 
 static SD_VARLINK_DEFINE_STRUCT_TYPE_FULL(
                 MemoryStats,
@@ -60,6 +71,7 @@ static SD_VARLINK_DEFINE_STRUCT_TYPE_FULL(
 
 static SD_VARLINK_DEFINE_METHOD(
                 Describe,
+                VARLINK_DEFINE_POLKIT_INPUT,
                 SD_VARLINK_FIELD_COMMENT("True iff vCPUs are executing"),
                 SD_VARLINK_DEFINE_OUTPUT(running, SD_VARLINK_BOOL, 0),
                 SD_VARLINK_FIELD_COMMENT("Backend-specific state string (e.g. 'running', 'paused', 'shutdown'); 'unknown' if unavailable"),
@@ -72,6 +84,7 @@ static SD_VARLINK_DEFINE_METHOD_FULL(
                 SD_VARLINK_REQUIRES_MORE,
                 SD_VARLINK_FIELD_COMMENT("If specified, only deliver events whose name matches one of these strings; null means all events"),
                 SD_VARLINK_DEFINE_INPUT(filter, SD_VARLINK_STRING, SD_VARLINK_NULLABLE|SD_VARLINK_ARRAY),
+                VARLINK_DEFINE_POLKIT_INPUT,
                 SD_VARLINK_FIELD_COMMENT("Name of the event"),
                 SD_VARLINK_DEFINE_OUTPUT(event, SD_VARLINK_STRING, 0),
                 SD_VARLINK_FIELD_COMMENT("Event-specific payload"),
@@ -84,25 +97,29 @@ static SD_VARLINK_DEFINE_METHOD(
                 SD_VARLINK_FIELD_COMMENT("Caller-supplied identifier for this binding (any non-empty string; machinectl uses '<provider>:<volume>' from the StorageProvider, but the form is not required)"),
                 SD_VARLINK_DEFINE_INPUT(name, SD_VARLINK_STRING, 0),
                 SD_VARLINK_FIELD_COMMENT("Backend-specific configuration"),
-                SD_VARLINK_DEFINE_INPUT(config, SD_VARLINK_STRING, SD_VARLINK_NULLABLE));
+                SD_VARLINK_DEFINE_INPUT(config, SD_VARLINK_STRING, SD_VARLINK_NULLABLE),
+                VARLINK_DEFINE_POLKIT_INPUT);
 
 static SD_VARLINK_DEFINE_METHOD(
                 RemoveStorage,
                 SD_VARLINK_FIELD_COMMENT("Identifier of the binding to detach (as supplied to AddStorage)"),
-                SD_VARLINK_DEFINE_INPUT(name, SD_VARLINK_STRING, 0));
+                SD_VARLINK_DEFINE_INPUT(name, SD_VARLINK_STRING, 0),
+                VARLINK_DEFINE_POLKIT_INPUT);
 
 static SD_VARLINK_DEFINE_METHOD(
                 ReplaceStorage,
                 SD_VARLINK_FIELD_COMMENT("Index of the attached file descriptor for the new backing storage"),
                 SD_VARLINK_DEFINE_INPUT(fileDescriptorIndex, SD_VARLINK_INT, 0),
                 SD_VARLINK_FIELD_COMMENT("Identifier of the existing binding whose backing is being replaced (as supplied to AddStorage)"),
-                SD_VARLINK_DEFINE_INPUT(name, SD_VARLINK_STRING, 0));
+                SD_VARLINK_DEFINE_INPUT(name, SD_VARLINK_STRING, 0),
+                VARLINK_DEFINE_POLKIT_INPUT);
 
 static SD_VARLINK_DEFINE_METHOD_FULL(
                 SetMemory,
                 SD_VARLINK_SUPPORTS_MORE|SD_VARLINK_EXPERIMENTAL,
                 SD_VARLINK_FIELD_COMMENT("Requested memory size in bytes"),
                 SD_VARLINK_DEFINE_INPUT(bytes, SD_VARLINK_INT, 0),
+                VARLINK_DEFINE_POLKIT_INPUT,
                 SD_VARLINK_FIELD_COMMENT("Memory size the machine converges toward: the requested size, rounded up to the backend's granularity"),
                 SD_VARLINK_DEFINE_OUTPUT(targetBytes, SD_VARLINK_INT, 0),
                 SD_VARLINK_FIELD_COMMENT("Memory size the machine currently sees, as last reported by the backend. null if not yet known"),

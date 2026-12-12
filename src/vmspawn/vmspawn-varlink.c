@@ -4,6 +4,7 @@
 #include <sys/stat.h>
 
 #include "alloc-util.h"
+#include "bus-polkit.h"
 #include "errno-util.h"
 #include "fd-util.h"
 #include "hashmap.h"
@@ -193,6 +194,7 @@ static int vl_method_add_storage(sd_varlink *link, sd_json_variant *parameters, 
                 { "fileDescriptorIndex", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_int,          voffsetof(p, fd_index), SD_JSON_MANDATORY },
                 { "name",                SD_JSON_VARIANT_STRING,        sd_json_dispatch_const_string, voffsetof(p, name),     SD_JSON_MANDATORY },
                 { "config",              SD_JSON_VARIANT_STRING,        sd_json_dispatch_const_string, voffsetof(p, config),   0                 },
+                VARLINK_DISPATCH_POLKIT_FIELD,
                 {}
         };
 
@@ -235,6 +237,7 @@ static int vl_method_remove_storage(sd_varlink *link, sd_json_variant *parameter
 
         static const sd_json_dispatch_field dispatch_table[] = {
                 { "name", SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, voffsetof(p, name), SD_JSON_MANDATORY },
+                VARLINK_DISPATCH_POLKIT_FIELD,
                 {}
         };
 
@@ -262,6 +265,7 @@ static int vl_method_replace_storage(sd_varlink *link, sd_json_variant *paramete
         static const sd_json_dispatch_field dispatch_table[] = {
                 { "fileDescriptorIndex", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_int,          voffsetof(p, fd_index), SD_JSON_MANDATORY },
                 { "name",                SD_JSON_VARIANT_STRING,        sd_json_dispatch_const_string, voffsetof(p, name),     SD_JSON_MANDATORY },
+                VARLINK_DISPATCH_POLKIT_FIELD,
                 {}
         };
 
@@ -311,6 +315,7 @@ static int vl_method_set_memory(sd_varlink *link, sd_json_variant *parameters, s
 
         static const sd_json_dispatch_field dispatch_table[] = {
                 { "bytes", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_uint64, 0, SD_JSON_MANDATORY },
+                VARLINK_DISPATCH_POLKIT_FIELD,
                 {}
         };
 
@@ -338,6 +343,7 @@ static int vl_method_subscribe_events(sd_varlink *link, sd_json_variant *paramet
 
         r = sd_varlink_dispatch(link, parameters, (const sd_json_dispatch_field[]) {
                 { "filter", _SD_JSON_VARIANT_TYPE_INVALID, sd_json_dispatch_strv, 0, SD_JSON_NULLABLE },
+                VARLINK_DISPATCH_POLKIT_FIELD,
                 {},
         }, &filter);
         if (r != 0)
