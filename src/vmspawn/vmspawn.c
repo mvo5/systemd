@@ -936,9 +936,6 @@ static int parse_argv(int argc, char *argv[]) {
         if (!strv_isempty(arg_bind_user_groups) && strv_isempty(arg_bind_user))
                 return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Cannot use --bind-user-group= without --bind-user=");
 
-        if (arg_ram_max > 0 && arg_ram_max < arg_ram)
-                return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Maximum RAM size must be greater than or equal to initial RAM size");
-
         if (arg_ram_slots > 0 && arg_ram_max == 0)
                 return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Memory hotplug slots require a maximum RAM size");
 
@@ -954,14 +951,6 @@ static int parse_argv(int argc, char *argv[]) {
                         return log_error_errno(SYNTHETIC_ERRNO(EOPNOTSUPP),
                                                "Read-only --extra-drive= is not supported with disk type nvme: '%s'.",
                                                d->path);
-
-        /* Extra drives get no ephemeral overlay, so the guest must not be able to write to them. */
-        if (arg_ephemeral)
-                FOREACH_ARRAY(d, arg_extra_drives.drives, arg_extra_drives.n_drives)
-                        if (!d->read_only && !disk_type_is_read_only(extra_drive_disk_type(d)))
-                                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
-                                                       "--ephemeral only supports read-only --extra-drive= (prefix ro: or disk type scsi-cd), not '%s' with disk type %s.",
-                                                       d->path, disk_type_to_string(extra_drive_disk_type(d)));
 
         if (arg_uid_shift != UID_INVALID && !arg_directory)
                 return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "--private-users= is only supported in combination with --directory=.");
@@ -4558,6 +4547,17 @@ static int determine_kernel(void) {
 }
 
 static int verify_arguments(void) {
+        if (arg_ram_max > 0 && arg_ram_max < arg_ram)
+                return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Maximum RAM size must be greater than or equal to initial RAM size");
+
+        /* Extra drives get no ephemeral overlay, so the guest must not be able to write to them. */
+        if (arg_ephemeral)
+                FOREACH_ARRAY(d, arg_extra_drives.drives, arg_extra_drives.n_drives)
+                        if (!d->read_only && !disk_type_is_read_only(extra_drive_disk_type(d)))
+                                return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                                       "--ephemeral only supports read-only --extra-drive= (prefix ro: or disk type scsi-cd), not '%s' with disk type %s.",
+                                                       d->path, disk_type_to_string(extra_drive_disk_type(d)));
+
         if (!strv_isempty(arg_initrds) && !arg_linux)
                 return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "Option --initrd= cannot be used without --linux=.");
 
