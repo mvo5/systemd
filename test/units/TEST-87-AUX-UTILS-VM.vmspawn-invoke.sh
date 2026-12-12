@@ -109,6 +109,20 @@ test "$(machine_control_address "$MACHINE")" = "$CONTROL"
 varlinkctl call "$CONTROL" io.systemd.MachineInstance.Describe '{}' |
     jq -e '.running == true and .memory.configuredBytes == 268435456' >/dev/null
 
+# The control socket is also linked into the registry, in the directories of the interfaces it provides
+LINK="/run/varlink/registry/io.systemd.MachineInstance/$MACHINE"
+test -S "$LINK"
+test -S "/run/varlink/registry/io.systemd.VirtualMachineInstance/$MACHINE"
+varlinkctl list-registry -j |
+    jq -e --arg m "$MACHINE" 'any(.[]; .interface == "io.systemd.MachineInstance" and .provider == $m)' >/dev/null
+varlinkctl call "$LINK" io.systemd.MachineInstance.Describe '{}' |
+    jq -e '.running == true' >/dev/null
+
+# Anybody may connect to the control socket, but an unprivileged caller has to pass polkit
+(! run0 --pipe -u testuser varlinkctl call "$CONTROL" io.systemd.MachineInstance.Pause '{}')
+varlinkctl call "$CONTROL" io.systemd.MachineInstance.Describe '{}' |
+    jq -e '.running == true' >/dev/null
+
 # The name is taken now
 (! varlinkctl call "$SOCKET" io.systemd.VirtualMachine.Start "{\"name\":\"$MACHINE\",\"image\":\"$IMAGE\"}") |&
     grep >/dev/null "io.systemd.VirtualMachine.MachineExists"
@@ -116,3 +130,6 @@ machinectl status "$MACHINE"
 
 machinectl terminate "$MACHINE"
 timeout 10 bash -c "while machinectl status '$MACHINE' &>/dev/null; do sleep .5; done"
+# The links in the registry are removed again
+timeout 10 bash -c "while test -L '$LINK'; do sleep .5; done"
+test ! -L "/run/varlink/registry/io.systemd.VirtualMachineInstance/$MACHINE"
