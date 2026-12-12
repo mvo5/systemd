@@ -208,6 +208,7 @@ All tools:
   it is available.
 
 * `$SYSTEMD_NSPAWN_LOCK=0` — if set, do not lock container images when running.
+  This also turns off the lock on the name of a machine.
 
 * `$SYSTEMD_NSPAWN_TMPFS_TMP=0` — if set, do not overmount `/tmp/` in the
   container with a tmpfs, but leave the directory from the image in place.

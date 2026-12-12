@@ -68,6 +68,7 @@ DECLARE_STRING_TABLE_LOOKUP(image_type, ImageType);
 
 int image_path_lock(RuntimeScope scope, const char *path, int operation, LockFile *global, LockFile *local);
 int image_name_lock(RuntimeScope scope, const char *name, int operation, LockFile *ret);
+int machine_name_lock(RuntimeScope scope, const char *name, int operation, LockFile *ret);
 
 int image_set_limit(Image *i, uint64_t referenced_max);
 int image_set_pool_limit(RuntimeScope scope, ImageClass class, uint64_t referenced_max);

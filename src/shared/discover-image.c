@@ -32,6 +32,7 @@
 #include "fs-util.h"
 #include "hashmap.h"
 #include "hostname-setup.h"
+#include "hostname-util.h"
 #include "id128-util.h"
 #include "label-util.h"
 #include "lock-util.h"
@@ -2347,13 +2348,42 @@ int image_read_metadata(Image *i, const char *root, const ImagePolicy *image_pol
         return 0;
 }
 
-int image_name_lock(
+static int name_lock(
                 RuntimeScope scope,
+                const char *prefix,
                 const char *name,
                 int operation,
                 LockFile *ret) {
 
         int r;
+
+        assert(prefix);
+        assert(name);
+        assert(ret);
+
+        if (secure_getenv_bool("SYSTEMD_NSPAWN_LOCK") == 0) {
+                *ret = (LockFile) LOCK_FILE_INIT;
+                return 0;
+        }
+
+        (void) make_lock_dir(scope);
+
+        _cleanup_free_ char *p = NULL;
+        r = runtime_directory_generic(scope, "systemd/nspawn/locks", &p);
+        if (r < 0)
+                return r;
+
+        if (!strextend(&p, "/", prefix, name))
+                return -ENOMEM;
+
+        return make_lock_file(p, operation, ret);
+}
+
+int image_name_lock(
+                RuntimeScope scope,
+                const char *name,
+                int operation,
+                LockFile *ret) {
 
         assert(name);
         assert(ret);
@@ -2366,22 +2396,25 @@ int image_name_lock(
         if (!image_name_is_valid(name))
                 return -EINVAL;
 
-        if (secure_getenv_bool("SYSTEMD_NSPAWN_LOCK") == 0) {
-                *ret = (LockFile) LOCK_FILE_INIT;
-                return 0;
-        }
+        return name_lock(scope, "name-", name, operation, ret);
+}
 
-        (void) make_lock_dir(scope);
+int machine_name_lock(
+                RuntimeScope scope,
+                const char *name,
+                int operation,
+                LockFile *ret) {
 
-        _cleanup_free_ char *p = NULL;
-        r = runtime_directory_generic(scope, "systemd/nspawn/locks/name-", &p);
-        if (r < 0)
-                return r;
+        assert(name);
+        assert(ret);
 
-        if (!strextend(&p, name))
-                return -ENOMEM;
+        /* Separate from image_name_lock(): the name of a machine does not have to be the name of the image
+         * it runs. */
 
-        return make_lock_file(p, operation, ret);
+        if (!hostname_is_valid(name, /* flags= */ 0))
+                return -EINVAL;
+
+        return name_lock(scope, "machine-", name, operation, ret);
 }
 
 int image_in_search_path(
