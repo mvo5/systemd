@@ -46,3 +46,6 @@ executables += [
                 'import' : ['systemd-vmspawn'],
         },
 ]
+
+install_data('io.systemd.VirtualMachine.policy',
+             install_dir : polkitpolicydir)

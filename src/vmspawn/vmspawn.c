@@ -24,6 +24,7 @@
 #include "bus-error.h"
 #include "bus-internal.h"
 #include "bus-locator.h"
+#include "bus-polkit.h"
 #include "bus-util.h"
 #include "capability-util.h"
 #include "chattr-util.h"
@@ -43,12 +44,14 @@
 #include "fs-util.h"
 #include "gpt.h"
 #include "group-record.h"
+#include "hashmap.h"
 #include "hexdecoct.h"
 #include "hostname-setup.h"
 #include "hostname-util.h"
 #include "id128-util.h"
 #include "initrd-cpio.h"
 #include "io-util.h"
+#include "json-util.h"
 #include "kernel-image.h"
 #include "lock-util.h"
 #include "log.h"
@@ -95,6 +98,8 @@
 #include "user-record.h"
 #include "user-util.h"
 #include "utf8.h"
+#include "varlink-io.systemd.VirtualMachine.h"
+#include "varlink-util.h"
 #include "verbs.h"
 #include "vmspawn-bind-volume.h"
 #include "vmspawn-memory.h"
@@ -105,6 +110,13 @@
 #include "vmspawn-settings.h"
 #include "vmspawn-util.h"
 #include "vmspawn-varlink.h"
+
+#define DEFAULT_RAM (UINT64_C(2) * U64_GB)
+
+/* How long a connection we got via Varlink may stay around without a Start() call, and how long the
+ * authorization of that call may take (i.e. the user answering the polkit prompt). */
+#define START_IDLE_TIMEOUT_USEC (30 * USEC_PER_SEC)
+#define START_AUTH_TIMEOUT_USEC (2 * USEC_PER_MINUTE)
 
 #define VM_TAP_HASH_KEY SD_ID128_MAKE(01,d0,c6,4c,2b,df,24,fb,c0,f8,b2,09,7d,59,b2,93)
 
@@ -156,7 +168,7 @@ static char *arg_machine = NULL;
 static char *arg_slice = NULL;
 static char **arg_property = NULL;
 static char *arg_cpus = NULL;
-static uint64_t arg_ram = UINT64_C(2) * U64_GB;
+static uint64_t arg_ram = DEFAULT_RAM;
 static uint64_t arg_ram_max = 0;
 static unsigned arg_ram_slots = 0;
 static int arg_kvm = -1;
@@ -2782,7 +2794,36 @@ static int discover_ovmf_config(OvmfConfig **ret, sd_json_variant **ret_firmware
         return 0;
 }
 
-static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd) {
+static int vl_reply_started(
+                sd_varlink *link,
+                unsigned cid,
+                const char *ssh_private_key_path,
+                const char *control_address,
+                const char *console_name) {
+
+        char ssh_address[STRLEN("vsock/") + DECIMAL_STR_MAX(unsigned)];
+        int r;
+
+        assert(link);
+
+        xsprintf(ssh_address, "vsock/%u", cid);
+
+        r = sd_varlink_replybo(
+                        link,
+                        SD_JSON_BUILD_PAIR_STRING("name", arg_machine),
+                        SD_JSON_BUILD_PAIR_ID128("id", arg_uuid),
+                        SD_JSON_BUILD_PAIR_CONDITION(cid != VMADDR_CID_ANY, "vSockCid", SD_JSON_BUILD_UNSIGNED(cid)),
+                        SD_JSON_BUILD_PAIR_CONDITION(cid != VMADDR_CID_ANY, "sshAddress", SD_JSON_BUILD_STRING(ssh_address)),
+                        JSON_BUILD_PAIR_STRING_NON_EMPTY("sshPrivateKeyPath", ssh_private_key_path),
+                        JSON_BUILD_PAIR_STRING_NON_EMPTY("controlAddress", control_address),
+                        JSON_BUILD_PAIR_STRING_NON_EMPTY("consoleName", console_name));
+        if (r < 0)
+                return r;
+
+        return sd_varlink_flush(link);
+}
+
+static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd, sd_varlink **start_link) {
         _cleanup_(ovmf_config_freep) OvmfConfig *ovmf_config = NULL;
         _cleanup_free_ char *qemu_binary = NULL, *mem = NULL;
         /* Always assigned paths below the runtime directory, whose removal takes them along. */
@@ -2808,6 +2849,8 @@ static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd) {
         int r;
 
         CLEANUP_ARRAY(children, n_children, fork_notify_terminate_many);
+
+        assert(start_link);
 
         polkit_agent_open();
 
@@ -2956,6 +2999,21 @@ static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd) {
         r = runtime_directory_make(arg_runtime_scope, "systemd/vmspawn", arg_machine, &runtime_dir);
         if (r < 0)
                 return log_error_errno(r, "Failed to create runtime directory: %m");
+
+        /* Lock the directory for as long as we use it, before we put anything into it. Other than the lock
+         * on the machine name this is not turned off by $SYSTEMD_NSPAWN_LOCK=0, so that Start() can always
+         * tell a leftover from a directory that is in use, see claim_machine_name(). */
+        _cleanup_close_ int runtime_dir_lock_fd = xopenat_lock(
+                        AT_FDCWD,
+                        runtime_dir,
+                        O_DIRECTORY|O_CLOEXEC,
+                        LOCK_BSD,
+                        LOCK_EX|LOCK_NB);
+        if (runtime_dir_lock_fd == -EAGAIN)
+                return log_error_errno(SYNTHETIC_ERRNO(EBUSY),
+                                       "Runtime directory %s is in use by another machine.", runtime_dir);
+        if (runtime_dir_lock_fd < 0)
+                return log_error_errno(runtime_dir_lock_fd, "Failed to lock runtime directory %s: %m", runtime_dir);
 
         /* If a previous vmspawn instance was killed without cleanup (e.g. SIGKILL), the directory may
          * already exist with stale contents. This is harmless: varlink's sockaddr_un_unlink() removes stale
@@ -3347,16 +3405,25 @@ static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd) {
                  * around in case we need to authenticate interactively. */
                 (void) polkit_agent_open_if_enabled(BUS_TRANSPORT_LOCAL, arg_ask_password);
 
-                r = pty_broker_acquire_pty(
-                                arg_runtime_scope,
-                                arg_console_mode == CONSOLE_BROKER_LOG ? "log" : "null",
-                                /* name= */ NULL,
-                                arg_ask_password,
-                                &master,
-                                &console_backend_fd,
-                                &console_pty_name);
-                if (r < 0)
-                        return r;
+                /* Use the name of the machine, so that the console is easy to find */
+                const char *pty_name = *start_link ? arg_machine : NULL;
+                for (;;) {
+                        r = pty_broker_acquire_pty(
+                                        arg_runtime_scope,
+                                        arg_console_mode == CONSOLE_BROKER_LOG ? "log" : "null",
+                                        pty_name,
+                                        arg_ask_password,
+                                        &master,
+                                        &console_backend_fd,
+                                        &console_pty_name);
+                        if (r >= 0)
+                                break;
+                        if (!pty_name || r != -EEXIST)
+                                return r;
+
+                        log_notice("Console name '%s' is taken already, letting the broker pick one.", pty_name);
+                        pty_name = NULL;
+                }
 
                 if (!arg_quiet && !isempty(console_pty_name))
                         log_info("Broker registered console pseudo TTY under name '%s'.", console_pty_name);
@@ -4317,6 +4384,15 @@ static int run_virtual_machine(int kvm_device_fd, int vhost_device_fd) {
                         log_warning_errno(r, "Failed to send readiness notification, ignoring: %m");
         }
 
+        if (*start_link) {
+                /* The machine keeps running also if the caller is gone already */
+                r = vl_reply_started(*start_link, child_cid, ssh_private_key_path, control_address, console_pty_name);
+                if (r < 0)
+                        log_warning_errno(r, "Failed to reply to Start() call, ignoring: %m");
+
+                *start_link = sd_varlink_close_unref(*start_link);
+        }
+
         /* All operations that might need Polkit authorizations (i.e. machine registration, netif
          * acquisition, …) are complete now, get rid of the agent again, so that we retain exclusive control
          * of the TTY from now on. */
@@ -4648,9 +4724,458 @@ static int verify_arguments(void) {
         return 0;
 }
 
-static int run(int argc, char *argv[]) {
+typedef struct StartContext {
+        Hashmap *polkit_registry;
+        sd_event_source *auth_timeout;
+        sd_varlink *link;
+        LockFile *machine_lock;
+} StartContext;
+
+static void start_context_done(StartContext *c) {
+        assert(c);
+
+        c->polkit_registry = hashmap_free(c->polkit_registry);
+        c->auth_timeout = sd_event_source_disable_unref(c->auth_timeout);
+        c->link = sd_varlink_close_unref(c->link);
+}
+
+static JSON_DISPATCH_ENUM_DEFINE(json_dispatch_network_stack, NetworkStack, network_stack_from_string);
+
+typedef struct StartParameters {
+        const char *name;
+        const char *image;
+        int ephemeral;
+        uint64_t cpus;
+        bool cpus_set;
+        uint64_t memory_bytes;
+        bool memory_bytes_set;
+        NetworkStack network;
+} StartParameters;
+
+/* There is no value of these fields that a caller cannot send, hence track separately if they are set */
+#define DEFINE_DISPATCH_START_UINT64(field)                                                \
+        static int dispatch_start_##field(                                                 \
+                        const char *name,                                                  \
+                        sd_json_variant *variant,                                          \
+                        sd_json_dispatch_flags_t flags,                                    \
+                        void *userdata) {                                                  \
+                StartParameters *p = ASSERT_PTR(userdata);                                 \
+                int r;                                                                     \
+                                                                                           \
+                if (sd_json_variant_is_null(variant)) {                                    \
+                        p->field##_set = false;                                            \
+                        return 0;                                                          \
+                }                                                                          \
+                                                                                           \
+                r = sd_json_dispatch_uint64(name, variant, flags, &p->field);              \
+                if (r < 0)                                                                 \
+                        return r;                                                          \
+                                                                                           \
+                p->field##_set = true;                                                     \
+                return 0;                                                                  \
+        }
+
+DEFINE_DISPATCH_START_UINT64(cpus);
+DEFINE_DISPATCH_START_UINT64(memory_bytes);
+
+static int dispatch_configuration(const char *name, sd_json_variant *variant, sd_json_dispatch_flags_t flags, void *userdata) {
+        static const sd_json_dispatch_field dispatch_table[] = {
+                { "ephemeral",   SD_JSON_VARIANT_BOOLEAN,       sd_json_dispatch_tristate,   offsetof(StartParameters, ephemeral),    SD_JSON_NULLABLE },
+                { "cpus",        _SD_JSON_VARIANT_TYPE_INVALID, dispatch_start_cpus,         0,                                       SD_JSON_NULLABLE },
+                { "memoryBytes", _SD_JSON_VARIANT_TYPE_INVALID, dispatch_start_memory_bytes, 0,                                       SD_JSON_NULLABLE },
+                { "network",     SD_JSON_VARIANT_STRING,        json_dispatch_network_stack, offsetof(StartParameters, network),      SD_JSON_NULLABLE },
+                {}
+        };
+
+        if (sd_json_variant_is_null(variant))
+                return 0;
+
+        return sd_json_dispatch(variant, dispatch_table, flags, userdata);
+}
+
+static int machine_exists(const char *name) {
+        _cleanup_(sd_varlink_unrefp) sd_varlink *vl = NULL;
+        _cleanup_free_ char *p = NULL;
+        const char *error_id = NULL;
+        int r;
+
+        assert(name);
+
+        r = runtime_directory_generic(arg_runtime_scope, "systemd/machine/io.systemd.Machine", &p);
+        if (r < 0)
+                return r;
+
+        r = sd_varlink_connect_address(&vl, p);
+        if (r < 0)
+                return r;
+
+        r = sd_varlink_callbo(
+                        vl,
+                        "io.systemd.Machine.List",
+                        /* ret_parameters= */ NULL,
+                        &error_id,
+                        SD_JSON_BUILD_PAIR_STRING("name", name));
+        if (r < 0)
+                return r;
+        if (streq_ptr(error_id, "io.systemd.Machine.NoSuchMachine"))
+                return false;
+        if (error_id)
+                return sd_varlink_error_to_errno(error_id, /* parameters= */ NULL);
+
+        return true;
+}
+
+static int claim_machine_name(const char *name, LockFile *ret) {
+        int r;
+
+        assert(name);
+        assert(ret);
+
+        /* Returns -EEXIST if there is a machine of this name already. Two machines with the same name would
+         * use the same runtime directory. Hence lock the name, so that only one of several concurrent calls
+         * for it gets through, and keep the lock for as long as we run. Then check that no machine of that
+         * name was started in some other way. */
+        _cleanup_(release_lock_file) LockFile lock = LOCK_FILE_INIT;
+        r = machine_name_lock(arg_runtime_scope, name, LOCK_EX|LOCK_NB, &lock);
+        if (r == -EBUSY)
+                return -EEXIST;
+        if (r < 0)
+                return log_error_errno(r, "Failed to lock machine name '%s': %m", name);
+
+        r = machine_exists(name);
+        if (r < 0)
+                log_debug_errno(r, "Failed to check if machine '%s' exists already, ignoring: %m", name);
+        else if (r > 0)
+                return -EEXIST;
+
+        /* A machine that was started with $SYSTEMD_NSPAWN_LOCK=0 does not take the lock and might not be
+         * registered, but it serves its control socket. */
+        _cleanup_free_ char *runtime_dir = NULL, *control = NULL;
+        r = runtime_directory_resolve(arg_runtime_scope, "systemd/vmspawn", name, &runtime_dir);
+        if (r < 0)
+                return log_error_errno(r, "Failed to determine runtime directory: %m");
+
+        control = path_join(runtime_dir, "control");
+        if (!control)
+                return log_oom();
+
+        _cleanup_close_ int control_fd = xsocket(AF_UNIX, SOCK_STREAM, /* protocol= */ 0);
+        if (control_fd < 0)
+                return log_error_errno(control_fd, "Failed to allocate socket: %m");
+
+        r = connect_unix_path(control_fd, AT_FDCWD, control);
+        if (r >= 0)
+                return -EEXIST;
+
+        /* It binds that socket late though. Hence check the lock that it holds on its runtime directory
+         * from early on, see run_virtual_machine(). */
+        _cleanup_close_ int runtime_dir_fd = xopenat_lock(
+                        AT_FDCWD,
+                        runtime_dir,
+                        O_DIRECTORY|O_CLOEXEC,
+                        LOCK_BSD,
+                        LOCK_EX|LOCK_NB);
+        if (runtime_dir_fd == -EAGAIN)
+                return -EEXIST;
+        if (runtime_dir_fd < 0 && runtime_dir_fd != -ENOENT)
+                return log_error_errno(runtime_dir_fd, "Failed to lock runtime directory %s: %m", runtime_dir);
+
+        /* A leftover of an instance that could not clean up must not leak into this machine (e.g. the TPM
+         * state). We hold the lock, hence nothing uses it. Keep the directory itself, so that somebody who
+         * waits for the lock does not end up with a lock on a directory that is gone. */
+        if (runtime_dir_fd >= 0) {
+                r = rm_rf(runtime_dir, REMOVE_PHYSICAL);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to empty stale runtime directory %s: %m", runtime_dir);
+        }
+
+        *ret = TAKE_GENERIC(lock, LockFile, LOCK_FILE_INIT);
+        return 0;
+}
+
+static int vl_method_start(sd_varlink *link, sd_json_variant *parameters, sd_varlink_method_flags_t flags, void *userdata) {
+        static const sd_json_dispatch_field dispatch_table[] = {
+                { "name",          SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, offsetof(StartParameters, name),  SD_JSON_MANDATORY },
+                { "image",         SD_JSON_VARIANT_STRING, sd_json_dispatch_const_string, offsetof(StartParameters, image), SD_JSON_MANDATORY },
+                { "configuration", SD_JSON_VARIANT_OBJECT, dispatch_configuration,        0,                                SD_JSON_NULLABLE  },
+                VARLINK_DISPATCH_POLKIT_FIELD,
+                {}
+        };
+
+        StartContext *c = ASSERT_PTR(userdata);
+        StartParameters p = {
+                .ephemeral = -1,
+                .network = _NETWORK_STACK_INVALID,
+        };
+        int r;
+
+        assert(link);
+
+        /* We reply once the machine is up, a call that expects no reply cannot be told about failures */
+        if (FLAGS_SET(flags, SD_VARLINK_METHOD_ONEWAY))
+                return log_debug_errno(SYNTHETIC_ERRNO(EINVAL), "Refusing oneway Start() call.");
+
+        r = sd_varlink_dispatch(link, parameters, dispatch_table, &p);
+        if (r != 0)
+                return r;
+
+        if (!hostname_is_valid(p.name, /* flags= */ 0))
+                return sd_varlink_error_invalid_parameter_name(link, "name");
+
+        if (!image_name_is_valid(p.image))
+                return sd_varlink_error_invalid_parameter_name(link, "image");
+
+        if (p.cpus_set && (p.cpus == 0 || p.cpus > UINT_MAX))
+                return sd_varlink_error_invalid_parameter_name(link, "cpus");
+
+        /* The size is rounded up to full megabytes later */
+        if (p.memory_bytes_set && (p.memory_bytes < U64_MB || p.memory_bytes > UINT64_MAX - U64_MB))
+                return sd_varlink_error_invalid_parameter_name(link, "memoryBytes");
+
+        /* Each connection is a process of ours and takes one of the slots for machines. Hence do not let a
+         * caller that never answers the polkit prompt keep us around forever. The idle timeout of the server
+         * does not cover this, as a method call is pending then. */
+        if (!c->auth_timeout) {
+                r = sd_event_add_time_relative(
+                                sd_varlink_get_event(link),
+                                &c->auth_timeout,
+                                CLOCK_MONOTONIC,
+                                START_AUTH_TIMEOUT_USEC,
+                                /* accuracy= */ 0,
+                                /* callback= */ NULL,
+                                INT_TO_PTR(-ETIMEDOUT));
+                if (r < 0)
+                        return log_error_errno(r, "Failed to set up authorization timeout: %m");
+        }
+
+        r = varlink_verify_polkit_async(
+                        link,
+                        /* bus= */ NULL,
+                        "io.systemd.VirtualMachine.start",
+                        (const char**) STRV_MAKE("name", p.name,
+                                                 "image", p.image),
+                        &c->polkit_registry);
+        if (r <= 0)
+                return r;
+
+        /* The same images as with --machine= */
+        _cleanup_(image_unrefp) Image *image = NULL;
+        r = image_find(arg_runtime_scope == RUNTIME_SCOPE_USER ? _RUNTIME_SCOPE_INVALID : arg_runtime_scope,
+                       IMAGE_MACHINE,
+                       p.image,
+                       /* root= */ NULL,
+                       &image);
+        if (r < 0 && r != -ENOENT)
+                return log_error_errno(r, "Failed to find image '%s': %m", p.image);
+        if (r == -ENOENT || !IN_SET(image->type, IMAGE_RAW, IMAGE_BLOCK))
+                return sd_varlink_error(
+                                link,
+                                "io.systemd.VirtualMachine.NoSuchImage",
+                                /* parameters= */ NULL);
+
+        /* We run as root, the access mode of the image would not stop us from writing to it */
+        if (image_is_read_only(image) && p.ephemeral <= 0)
+                return sd_varlink_error_errno(link, -EROFS);
+
+        _cleanup_(release_lock_file) LockFile lock = LOCK_FILE_INIT;
+        r = claim_machine_name(p.name, &lock);
+        if (r == -EEXIST)
+                return sd_varlink_error(
+                                link,
+                                "io.systemd.VirtualMachine.MachineExists",
+                                /* parameters= */ NULL);
+        if (r < 0)
+                return r;
+
+        r = free_and_strdup_warn(&arg_machine, p.name);
+        if (r < 0)
+                return r;
+
+        r = free_and_strdup_warn(&arg_image, image->path);
+        if (r < 0)
+                return r;
+
+        /* Images that are found by name are never in another format */
+        arg_image_format = IMAGE_FORMAT_RAW;
+
+        /* A field that is not set gets its default, also if our command line says something else */
+        arg_ephemeral = p.ephemeral > 0;
+
+        /* Each machine gets an ID of its own, so that the caller can tell it apart from others of the same
+         * name. */
+        r = sd_id128_randomize(&arg_uuid);
+        if (r < 0)
+                return log_error_errno(r, "Failed to generate machine ID: %m");
+
+        _cleanup_free_ char *cpus = NULL;
+        if (p.cpus_set && asprintf(&cpus, "%" PRIu64, p.cpus) < 0)
+                return log_oom();
+        free_and_replace(arg_cpus, cpus);
+
+        arg_ram = p.memory_bytes_set ? p.memory_bytes : DEFAULT_RAM;
+        arg_ram_max = 0;
+        arg_ram_slots = 0;
+
+        /* The same default as systemd-vmspawn@.service */
+        arg_network_stack = p.network >= 0 ? p.network : NETWORK_STACK_TAP;
+
+        /* The reply is sent once the machine is up, and the machine runs in an event loop of its own.
+         * Hence leave this one and keep the connection. */
+        r = sd_event_exit(sd_varlink_get_event(link), EXIT_SUCCESS);
+        if (r < 0)
+                return r;
+
+        sd_varlink_detach_event(link);
+        c->link = sd_varlink_ref(link);
+        *c->machine_lock = TAKE_GENERIC(lock, LockFile, LOCK_FILE_INIT);
+
+        return 0;
+}
+
+static int vl_server(sd_varlink **ret_link, LockFile *machine_lock) {
+        _cleanup_(start_context_done) StartContext c = {
+                .machine_lock = ASSERT_PTR(machine_lock),
+        };
+        _cleanup_(sd_varlink_server_unrefp) sd_varlink_server *varlink_server = NULL;
+        int r;
+
+        assert(ret_link);
+
+        r = varlink_server_new(&varlink_server, SD_VARLINK_SERVER_INHERIT_USERDATA, &c);
+        if (r < 0)
+                return log_error_errno(r, "Failed to allocate Varlink server: %m");
+
+        r = sd_varlink_server_add_interface(varlink_server, &vl_interface_io_systemd_VirtualMachine);
+        if (r < 0)
+                return log_error_errno(r, "Failed to add Varlink interface: %m");
+
+        r = sd_varlink_server_bind_method(
+                        varlink_server,
+                        "io.systemd.VirtualMachine.Start",
+                        vl_method_start);
+        if (r < 0)
+                return log_error_errno(r, "Failed to bind Varlink method: %m");
+
+        /* A connection that never calls Start() must not keep us around forever either */
+        r = sd_varlink_server_set_idle_timeout(varlink_server, START_IDLE_TIMEOUT_USEC);
+        if (r < 0)
+                return log_error_errno(r, "Failed to set Varlink idle timeout: %m");
+
+        r = sd_varlink_server_loop_auto(varlink_server);
+        if (r == -ETIMEDOUT)
+                return log_error_errno(r, "Start() call was not authorized in time, giving up.");
+        if (r < 0)
+                return log_error_errno(r, "Failed to run Varlink event loop: %m");
+
+        /* The connection is used after our context is gone */
+        (void) sd_varlink_server_set_userdata(varlink_server, NULL);
+        (void) sd_varlink_server_detach_event(varlink_server);
+
+        if (!c.link) {
+                *ret_link = NULL;
+                return 0;
+        }
+
+        (void) sd_varlink_set_userdata(c.link, NULL);
+
+        *ret_link = TAKE_PTR(c.link);
+        return 1;
+}
+
+static int start_virtual_machine(sd_varlink **start_link) {
         int r, kvm_device_fd = -EBADF, vhost_device_fd = -EBADF;
         _cleanup_strv_free_ char **names = NULL;
+
+        assert(start_link);
+
+        r = determine_names();
+        if (r < 0)
+                return r;
+
+        r = determine_kernel();
+        if (r < 0)
+                return r;
+
+        r = verify_arguments();
+        if (r < 0)
+                return r;
+
+        /* Two machines with the same name would use the same runtime directory. If we got started via
+         * Varlink the lock was taken in vl_method_start() already. */
+        _cleanup_(release_lock_file) LockFile machine_lock = LOCK_FILE_INIT;
+        if (!*start_link) {
+                r = machine_name_lock(arg_runtime_scope, arg_machine, LOCK_EX|LOCK_NB, &machine_lock);
+                if (r == -EBUSY)
+                        return log_error_errno(r, "A machine with the name '%s' is running already.", arg_machine);
+                if (r < 0)
+                        return log_error_errno(r, "Failed to lock machine name '%s': %m", arg_machine);
+        }
+
+        if (!arg_quiet && arg_console_mode != CONSOLE_GUI) {
+                _cleanup_free_ char *u = NULL;
+                const char *vm_path = arg_image ?: arg_directory;
+                (void) terminal_urlify_path(vm_path, vm_path, &u);
+
+                log_info("%s %sSpawning VM %s on %s.%s",
+                         glyph(GLYPH_LIGHT_SHADE), ansi_grey(), arg_machine, u ?: vm_path, ansi_normal());
+
+                if (IN_SET(arg_console_mode, CONSOLE_INTERACTIVE, CONSOLE_BROKER, CONSOLE_BROKER_LOG) && ptyfwd_allow_hotkeys())
+                        log_info("%s %sPress %sCtrl-]%s three times within 1s to kill VM.%s",
+                                 glyph(GLYPH_LIGHT_SHADE), ansi_grey(), ansi_highlight(), ansi_grey(), ansi_normal());
+                else if (arg_console_mode == CONSOLE_NATIVE)
+                        log_info("%s %sPress %sCtrl-a x%s to kill VM.%s",
+                                 glyph(GLYPH_LIGHT_SHADE), ansi_grey(), ansi_highlight(), ansi_grey(), ansi_normal());
+        }
+
+        /* When invoked via Varlink the only fd passed to us is the connection, which the Varlink server
+         * owns already. */
+        int n = *start_link ? 0 : sd_listen_fds_with_names(/* unset_environment= */ true, &names);
+        if (n < 0)
+                return log_error_errno(n, "Failed to get passed file descriptors: %m");
+
+        for (int i = 0; i < n; i++) {
+                int fd = SD_LISTEN_FDS_START + i;
+                if (streq(names[i], "kvm"))
+                        kvm_device_fd = fd;
+                else if (streq(names[i], "vhost-vsock"))
+                        vhost_device_fd = fd;
+                else {
+                        log_notice("Couldn't recognize passed fd %d (%s), closing fd and ignoring...", fd, names[i]);
+                        safe_close(fd);
+                }
+        }
+
+        return run_virtual_machine(kvm_device_fd, vhost_device_fd, start_link);
+}
+
+static int invoked_via_varlink(void) {
+        _cleanup_strv_free_ char **names = NULL;
+        int r, b;
+
+        /* sd_varlink_invocation() is also true for a regular invocation that merely inherited
+         * $SYSTEMD_VARLINK_LISTEN, which shall work as usual. Other fds that are passed to us are the kvm
+         * and vhost-vsock ones, see start_virtual_machine(). */
+
+        r = sd_listen_fds_with_names(/* unset_environment= */ false, &names);
+        if (r < 0)
+                return r;
+        if (r != 1 || !streq(names[0], "varlink"))
+                return false;
+
+        r = getsockopt_int(SD_LISTEN_FDS_START, SOL_SOCKET, SO_ACCEPTCONN, &b);
+        if (r < 0)
+                return r;
+        if (b)
+                return -EISCONN; /* A listening socket, i.e. Accept=no */
+
+        return true;
+}
+
+static int run(int argc, char *argv[]) {
+        /* Held until we are done with everything, in particular with the runtime directory of the machine */
+        _cleanup_(release_lock_file) LockFile machine_lock = LOCK_FILE_INIT;
+        _cleanup_(sd_varlink_close_unrefp) sd_varlink *start_link = NULL;
+        int r;
 
         LIBBLKID_NOTE(recommended);
         LIBSELINUX_NOTE(recommended);
@@ -4685,51 +5210,38 @@ static int run(int argc, char *argv[]) {
                 return 0;
         }
 
-        r = determine_names();
+        r = invoked_via_varlink();
+        if (r == -EISCONN)
+                return log_error_errno(r, "Got a listening Varlink socket passed, but only connections are supported (Accept=yes).");
         if (r < 0)
-                return r;
+                return log_error_errno(r, "Failed to check if invoked in Varlink mode: %m");
+        if (r > 0) {
+                if (arg_machine || arg_image || arg_directory)
+                        return log_error_errno(SYNTHETIC_ERRNO(EINVAL),
+                                               "--machine=, --image= and --directory= cannot be used when invoked via Varlink.");
 
-        r = determine_kernel();
-        if (r < 0)
-                return r;
+                /* We serve the one connection we got passed, and nothing else */
+                (void) unsetenv("SYSTEMD_VARLINK_LISTEN");
 
-        r = verify_arguments();
-        if (r < 0)
-                return r;
+                r = vl_server(&start_link, &machine_lock);
+                if (r <= 0)
+                        return r;
 
-        if (!arg_quiet && arg_console_mode != CONSOLE_GUI) {
-                _cleanup_free_ char *u = NULL;
-                const char *vm_path = arg_image ?: arg_directory;
-                (void) terminal_urlify_path(vm_path, vm_path, &u);
-
-                log_info("%s %sSpawning VM %s on %s.%s",
-                         glyph(GLYPH_LIGHT_SHADE), ansi_grey(), arg_machine, u ?: vm_path, ansi_normal());
-
-                if (IN_SET(arg_console_mode, CONSOLE_INTERACTIVE, CONSOLE_BROKER, CONSOLE_BROKER_LOG) && ptyfwd_allow_hotkeys())
-                        log_info("%s %sPress %sCtrl-]%s three times within 1s to kill VM.%s",
-                                 glyph(GLYPH_LIGHT_SHADE), ansi_grey(), ansi_highlight(), ansi_grey(), ansi_normal());
-                else if (arg_console_mode == CONSOLE_NATIVE)
-                        log_info("%s %sPress %sCtrl-a x%s to kill VM.%s",
-                                 glyph(GLYPH_LIGHT_SHADE), ansi_grey(), ansi_highlight(), ansi_grey(), ansi_normal());
+                /* QEMU and our helpers shall not inherit the environment variables that describe the
+                 * connection */
+                (void) sd_listen_fds(/* unset_environment= */ true);
         }
 
-        int n = sd_listen_fds_with_names(/* unset_environment= */ true, &names);
-        if (n < 0)
-                return log_error_errno(n, "Failed to get passed file descriptors: %m");
-
-        for (int i = 0; i < n; i++) {
-                int fd = SD_LISTEN_FDS_START + i;
-                if (streq(names[i], "kvm"))
-                        kvm_device_fd = fd;
-                else if (streq(names[i], "vhost-vsock"))
-                        vhost_device_fd = fd;
-                else {
-                        log_notice("Couldn't recognize passed fd %d (%s), closing fd and ignoring...", fd, names[i]);
-                        safe_close(fd);
-                }
+        r = start_virtual_machine(&start_link);
+        if (start_link) {
+                /* Give up the name before the caller learns about the failure, so that it may try again
+                 * right away */
+                release_lock_file(&machine_lock);
+                (void) sd_varlink_error_errno(start_link, r < 0 ? r : -ECANCELED);
+                (void) sd_varlink_flush(start_link);
         }
 
-        return run_virtual_machine(kvm_device_fd, vhost_device_fd);
+        return r;
 }
 
 DEFINE_MAIN_FUNCTION_WITH_POSITIVE_FAILURE(run);

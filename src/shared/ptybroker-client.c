@@ -118,6 +118,9 @@ int pty_broker_acquire_pty(
                         SD_JSON_BUILD_PAIR_BOOLEAN("allowInteractiveAuthentication", allow_interactive_auth));
         if (r < 0)
                 return log_error_errno(r, "Failed to call AcquirePty(): %m");
+        if (streq_ptr(error_id, "io.systemd.PTYBroker.PtyExists"))
+                return log_error_errno(SYNTHETIC_ERRNO(EEXIST),
+                                       "Failed to acquire PTY from ptybrokerd: %s", error_id);
         if (error_id)
                 return log_error_errno(sd_varlink_error_to_errno(error_id, reply),
                                        "Failed to acquire PTY from ptybrokerd: %s", error_id);
