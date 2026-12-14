@@ -107,6 +107,11 @@
     machines. The Varlink interface may be used to register machines with optional extensions, e.g. with an
     SSH key / address; it can be queried with
     <command>varlinkctl introspect /run/systemd/machine/io.systemd.Machine io.systemd.Machine</command>.
+    If a machine is registered with a control address, the daemon links that socket into the Varlink
+    registry as
+    <filename>/run/varlink/registry/io.systemd.MachineInstance/<replaceable>NAME</replaceable></filename>
+    for as long as the machine exists. The system instance only does this for machines that were registered
+    by root, the machines of other users are linked in the registry of their user instance.
     For more information please consult
     <citerefentry><refentrytitle>sd-login</refentrytitle><manvolnum>3</manvolnum></citerefentry>
     and

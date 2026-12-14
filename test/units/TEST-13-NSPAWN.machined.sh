@@ -365,6 +365,14 @@ varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.List 
 varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.List '{"name":"registered-container"}' | jq '.sshPrivateKeyPath' | grep 'non-existent' >/dev/null
 varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.Unregister '{"name": "registered-container"}'
 
+# the control socket of a machine is linked into the Varlink registry, in the directory of its interface
+varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.Register '{"name": "registered-control", "class": "container", "controlAddress": "/run/systemd/io.systemd.Manager"}'
+test "$(readlink /run/varlink/registry/io.systemd.MachineInstance/registered-control)" = /run/systemd/io.systemd.Manager
+varlinkctl list-registry -j |
+    jq -e 'any(.[]; .interface == "io.systemd.MachineInstance" and .provider == "registered-control")'
+varlinkctl call /run/systemd/machine/io.systemd.Machine io.systemd.Machine.Unregister '{"name": "registered-control"}'
+test ! -L /run/varlink/registry/io.systemd.MachineInstance/registered-control
+
 # test io.systemd.Machine.List with addresses, OSRelease, and UIDShift fields
 create_dummy_container "/var/lib/machines/container-without-os-release"
 cat >>/var/lib/machines/container-without-os-release/sbin/init <<'EOF'

@@ -32,6 +32,7 @@
 #include "namespace-util.h"
 #include "operation.h"
 #include "parse-util.h"
+#include "path-lookup.h"
 #include "path-util.h"
 #include "process-util.h"
 #include "serialize.h"
@@ -287,6 +288,79 @@ static void machine_unlink(Machine *m) {
 
         if (m->state_file)
                 (void) unlink(m->state_file);
+}
+
+static int machine_registry_link(Machine *m, char **ret) {
+        _cleanup_free_ char *registry = NULL;
+        int r;
+
+        assert(m);
+        assert(m->manager);
+        assert(ret);
+
+        r = runtime_directory_generic(m->manager->runtime_scope, "varlink/registry", &registry);
+        if (r < 0)
+                return r;
+
+        char *link = path_join(registry, "io.systemd.MachineInstance", m->name);
+        if (!link)
+                return -ENOMEM;
+
+        *ret = link;
+        return 0;
+}
+
+static bool machine_shall_link_control_socket(Machine *m) {
+        assert(m);
+        assert(m->manager);
+
+        if (!m->control_address)
+                return false;
+
+        /* The user instance links into the registry of its user, where only that user registers machines.
+         * The system instance accepts registrations from any local user, with a control address of their
+         * choice, but what is in the system registry is trusted. Hence only link there what root
+         * registered. */
+        return m->manager->runtime_scope == RUNTIME_SCOPE_USER || m->uid == 0;
+}
+
+static int machine_link_control_socket(Machine *m) {
+        _cleanup_free_ char *link = NULL;
+        int r;
+
+        assert(m);
+
+        /* Makes the control socket of the machine reachable for clients that only know the Varlink
+         * registry. */
+
+        if (!machine_shall_link_control_socket(m))
+                return 0;
+
+        r = machine_registry_link(m, &link);
+        if (r < 0)
+                return log_warning_errno(r, "Failed to determine Varlink registry path: %m");
+
+        r = mkdir_parents_label(link, 0755);
+        if (r < 0)
+                return log_warning_errno(r, "Failed to create parent directory of '%s': %m", link);
+
+        r = symlink_atomic(m->control_address, link);
+        if (r < 0)
+                return log_warning_errno(r, "Failed to create symlink '%s': %m", link);
+
+        return 0;
+}
+
+static void machine_unlink_control_socket(Machine *m) {
+        _cleanup_free_ char *link = NULL;
+
+        assert(m);
+
+        if (!machine_shall_link_control_socket(m))
+                return;
+
+        if (machine_registry_link(m, &link) >= 0)
+                (void) unlink(link);
 }
 
 static void parse_pid_and_pidfdid(
@@ -806,6 +880,9 @@ int machine_start(Machine *m, sd_bus_message *properties, sd_bus_error *error) {
         /* The machine works without the SSH agent, so ignore failures. machine_start_ssh_agent() logs them. */
         (void) machine_start_ssh_agent(m);
 
+        /* The machine works without the link, so ignore failures. machine_link_control_socket() logs them. */
+        (void) machine_link_control_socket(m);
+
         log_struct(LOG_INFO,
                    LOG_MESSAGE_ID(SD_MESSAGE_MACHINE_START_STR),
                    LOG_ITEM("NAME=%s", m->name),
@@ -877,6 +954,7 @@ int machine_finalize(Machine *m) {
         }
 
         machine_stop_ssh_agent(m);
+        machine_unlink_control_socket(m);
         machine_unlink(m);
         machine_add_to_gc_queue(m);
 
